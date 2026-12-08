@@ -1,16 +1,21 @@
 <#
 .SYNOPSIS
-Runs an AiClusterHub DeepSWE evaluation under WSL 2.
+Runs AISBench performance, accuracy and DeepSWE evaluations under WSL 2.
 .DESCRIPTION
-Requires an x64 WSL 2 Linux distribution with Python 3.10+, Git, curl, tar,
-and access to a Linux Docker daemon with the Compose and Buildx plugins.
+Requires an x64 WSL 2 Linux distribution with Python 3.10+, Git and curl.
+Agent mode also needs tar, Linux Docker, Compose and Buildx.
 The first run installs the pinned benchmark runtime and caches task files
 and Agent dependencies in the selected distribution.
+.PARAMETER Mode
+Select Agent (default), Perf for performance, or Acc for accuracy.
 .PARAMETER ApiKey
 SecureString API key. Defaults to OPENAI_API_KEY or a masked prompt.
 Use -NoAuth for endpoints that accept the EMPTY placeholder.
 .PARAMETER DatasetPath
-Optional Windows or WSL path to an existing directory of Harbor tasks.
+Windows or WSL path to the selected dataset. Agent mode accepts a directory of
+Harbor tasks. Performance and accuracy accept the selected benchmark's native format.
+.PARAMETER TokenizerPath
+Local Hugging Face tokenizer directory. Required for performance metrics.
 .PARAMETER WslUser
 Optional account in the chosen WSL distribution. This account needs Docker access.
 .PARAMETER PrepareOnly
@@ -22,35 +27,61 @@ Downloads and checks the runtime and dataset without sending model requests.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [ValidateSet('DeepSWE', 'DeepSWE-mini')] [string] $Dataset,
+    [Parameter(Mandatory)] [ValidateNotNullOrEmpty()] [string] $Dataset,
     [Parameter(Mandatory)] [uri] $ApiBase,
     [Parameter(Mandatory)] [ValidateNotNullOrEmpty()] [string] $Model,
     [securestring] $ApiKey,
     [switch] $NoAuth,
+    [ValidateSet('Agent', 'Perf', 'Acc')] [string] $Mode = 'Agent',
     [ValidateRange(1, 2147483647)] [int] $Attempts = 1,
-    [ValidateRange(1, 2147483647)] [int] $Concurrency = 5,
+    [ValidateRange(1, 2147483647)] [int] $Concurrency,
     [double] $TimeoutMultiplier = 1.0,
     [AllowEmptyString()] [string] $LlmCallKwargs = 'temperature=1, top_p=0.95, max_tokens=16384',
     [string] $Distribution,
     [string] $WslUser,
     [string] $DatasetPath,
+    [ValidateRange(1, 2147483647)] [int] $InputLength = 2048,
+    [ValidateRange(1, 2147483647)] [int] $OutputLength = 2048,
+    [ValidateRange(0, 2147483647)] [int] $DatasetCount,
+    [double] $RequestRate = 0,
+    [ValidateSet('Chat', 'Completion')] [string] $ApiType = 'Chat',
+    [string] $TokenizerPath,
+    [switch] $Warmup,
     [string] $OutputDirectory = (Join-Path (Get-Location).Path 'deepswe-results'),
     [switch] $PrepareOnly
 )
 
 $ErrorActionPreference = 'Stop'
 if ($NoAuth -and $ApiKey) { throw 'Choose either -ApiKey or -NoAuth.' }
+if ($Mode -eq 'Agent' -and $Dataset -notin 'DeepSWE', 'DeepSWE-mini') {
+    throw 'Agent mode accepts DeepSWE or DeepSWE-mini.'
+}
+if (-not $PSBoundParameters.ContainsKey('Concurrency')) {
+    $Concurrency = if ($Mode -eq 'Agent') { 5 } else { 60 }
+}
+if (-not $PSBoundParameters.ContainsKey('DatasetCount') -and $Mode -eq 'Perf' -and $Dataset -eq 'Fixed') {
+    $DatasetCount = 120
+}
+if ($Mode -ne 'Agent' -and -not $PSBoundParameters.ContainsKey('LlmCallKwargs')) {
+    $LlmCallKwargs = if ($Mode -eq 'Perf') { 'temperature=0' } else { 'temperature=0.6, top_p=0.95' }
+}
+if ([double]::IsNaN($RequestRate) -or [double]::IsInfinity($RequestRate) -or $RequestRate -lt 0) {
+    throw 'RequestRate must be finite and nonnegative.'
+}
 if ([double]::IsNaN($TimeoutMultiplier) -or [double]::IsInfinity($TimeoutMultiplier) -or
     $TimeoutMultiplier -lt 0.1) {
     throw 'TimeoutMultiplier must be finite and at least 0.1.'
 }
 if (-not $ApiBase.IsAbsoluteUri -or $ApiBase.Scheme -notin 'http', 'https' -or
     $ApiBase.UserInfo -or $ApiBase.Query -or $ApiBase.Fragment -or
-    $ApiBase.AbsolutePath.TrimEnd('/').EndsWith('/chat/completions')) {
+    $ApiBase.AbsolutePath.TrimEnd('/').EndsWith('/completions')) {
     throw 'Use an HTTP(S) OpenAI API base URL such as https://gateway.example/v1.'
 }
 if ($DatasetPath -and -not $DatasetPath.StartsWith('/')) {
     $DatasetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DatasetPath)
+}
+if ($TokenizerPath -and -not $TokenizerPath.StartsWith('/')) {
+    $TokenizerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TokenizerPath)
 }
 
 $wsl = (Get-Command wsl.exe -ErrorAction SilentlyContinue).Source
@@ -80,6 +111,7 @@ if (-not $PrepareOnly) {
 }
 
 $inputJson = @{
+    mode = $Mode.ToLowerInvariant()
     dataset = $Dataset
     dataset_path = $DatasetPath
     api_base = $ApiBase.AbsoluteUri
@@ -89,6 +121,13 @@ $inputJson = @{
     concurrency = $Concurrency
     timeout_multiplier = $TimeoutMultiplier
     llm_call_kwargs = $LlmCallKwargs
+    input_length = $InputLength
+    output_length = $OutputLength
+    dataset_count = $DatasetCount
+    request_rate = $RequestRate
+    api_type = $ApiType.ToLowerInvariant()
+    tokenizer_path = $TokenizerPath
+    warmup = [bool] $Warmup
     output_directory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
     prepare_only = [bool] $PrepareOnly
 } | ConvertTo-Json -Compress

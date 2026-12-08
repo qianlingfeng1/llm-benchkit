@@ -36,8 +36,10 @@ from app.shared.harbor_agent_network import (  # noqa: E402
     _render_harbor_ownership_compose,
 )
 from app.shared.terminal_agent_runtime import TERMINALBENCH_AGENT_DEPS_BASE_URL  # noqa: E402
+from api_benchmark import api_results, check_inputs, prepare_api_benchmark  # noqa: E402
 
 AGENT = "mini-swe-agent"
+ARROW_REQUIREMENT = "pyarrow==20.0.0"
 UV_VERSION = "0.9.5"
 UV_WHEEL_HASH = "6507bbbcd788553ec4ad5a96fa19364dc0f58b023e31d79868773559a83ec181"
 DATASETS = {
@@ -53,12 +55,15 @@ def run(*args, capture=False, **kwargs):
     return result.stdout.strip() if capture else None
 
 
-def preflight():
+def preflight(agent_mode):
     if platform.machine() != "x86_64" or sys.version_info < (3, 10):
         raise ValueError("Use an x86_64 WSL 2 distribution with Python 3.10 or newer.")
-    missing = [command for command in ("git", "curl", "tar", "docker") if not shutil.which(command)]
+    required = ("git", "curl", "tar", "docker") if agent_mode else ("git", "curl")
+    missing = [command for command in required if not shutil.which(command)]
     if missing:
         raise ValueError("Missing WSL commands: " + ", ".join(missing))
+    if not agent_mode:
+        return
     try:
         docker_os = run("docker", "info", "--format", "{{.OSType}}", capture=True,
                         stderr=subprocess.PIPE)
@@ -159,7 +164,8 @@ def prepare_runtime(cache, versions):
             "\n".join(line for line in original.splitlines() if "AISBench/harbor" not in line) + "\n",
             encoding="utf-8",
         )
-        run(*pip, "install", source / "aisbench", "-r", requirements, source / "harbor")
+        run(*pip, "install", source / "aisbench", "-r", requirements, source / "harbor",
+            ARROW_REQUIREMENT)
     run(venv / "bin" / "python", "-c",
         "from importlib.metadata import version; import sys; "
         "assert version('harbor') == sys.argv[1]; "
@@ -167,6 +173,18 @@ def prepare_runtime(cache, versions):
         versions["HARBOR_VERSION"])
     marker.touch()
     return executable
+
+
+def prepare_api_runtime(executable):
+    python = executable.parent / "python"
+    check = "import ais_bench.benchmark.datasets.custom"
+    try:
+        run(python, "-c", check, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError:
+        # Runtime caches created before API modes were added may contain an
+        # Arrow wheel that requires NumPy 2, while AISBench requires NumPy 1.
+        run(python, "-m", "pip", "install", ARROW_REQUIREMENT)
+        run(python, "-c", check)
 
 
 def prepare_agent(cache):
@@ -216,17 +234,21 @@ def write_config(job, task_name, dataset, deps, args):
     return path
 
 
-def run_evaluation(executable, config, work, log_path, key, run_id):
+def run_evaluation(launcher, job, work, log_path, key, run_id, api_host):
     env = dict(
         os.environ,
         OPENAI_API_KEY=key,
         PYTHONUNBUFFERED="1",
-        PATH=str(executable.parent) + os.pathsep + os.environ["PATH"],
+        PYTHONPATH=os.pathsep.join(filter(None, (str(job), os.environ.get("PYTHONPATH")))),
+        PATH=str(launcher[0].parent) + os.pathsep + os.environ["PATH"],
         AICLUSTERHUB_TERMINAL_RUN_ID=run_id,
     )
-    command = [executable, config, "--mode", "agent", "--work-dir", work, "--debug"]
+    if api_host in {"localhost", "127.0.0.1", "::1"}:
+        for variable in ("NO_PROXY", "no_proxy"):
+            env[variable] = ",".join(filter(None, (env.get(variable), api_host)))
+    command = [*launcher, "--work-dir", work]
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
-        command, env=env, cwd=config.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        command, env=env, cwd=job, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
     ) as process:
         try:
@@ -270,9 +292,15 @@ def main():
     key = args.pop("api_key")
     # The incoming key is only available to the AISBench process, not downloads or git.
     os.environ.pop("OPENAI_API_KEY", None)
-    task_name, root = DATASETS[args["dataset"].lower()]
+    mode = args.get("mode", "agent")
+    agent_mode = mode == "agent"
+    if agent_mode:
+        task_name, root = DATASETS[args["dataset"].lower()]
+    else:
+        inputs = check_inputs(args, wsl_path)
+        task_name = f"{mode}-{inputs[0]}"
     base = urlsplit(args["api_base"])
-    if base.hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+    if agent_mode and base.hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
         raise ValueError("Use a URL reachable from Docker, such as host.docker.internal on Docker Desktop.")
     if not math.isfinite(args["timeout_multiplier"]) or args["timeout_multiplier"] < 0.1:
         raise ValueError("TimeoutMultiplier must be finite and at least 0.1.")
@@ -281,7 +309,7 @@ def main():
     if any(char.isspace() or char in '"\\' for char in args["api_base"]):
         raise ValueError("Percent-encode spaces and quotes in the API base URL.")
     parse_terminal_llm_kwargs(args["llm_call_kwargs"])
-    preflight()
+    preflight(agent_mode)
 
     cache = Path.home() / ".cache" / "aiclusterhub-deepswe"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -292,33 +320,62 @@ def main():
     )
     with (cache / "prepare.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        dataset, revision, task_count = prepare_dataset(cache, root, args["dataset_path"])
+        if agent_mode:
+            dataset, revision, task_count = prepare_dataset(cache, root, args["dataset_path"])
         executable = prepare_runtime(cache, versions)
-        deps = prepare_agent(cache)
+        if agent_mode:
+            deps = prepare_agent(cache)
+        else:
+            prepare_api_runtime(executable)
 
     run_id = f"{task_name}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     output = wsl_path(args["output_directory"]) / run_id
     output.mkdir(parents=True)
     job = cache / "runs" / run_id
     job.mkdir(mode=0o700, parents=True)
-    config = write_config(job, task_name, dataset, deps, args)
-    print(f"Dataset: {dataset} ({task_count} tasks; revision: {revision or 'local'})")
+    if agent_mode:
+        config = write_config(job, task_name, dataset, deps, args)
+        launcher = [executable, config, "--mode", "agent", "--debug"]
+        print(f"Dataset: {dataset} ({task_count} tasks; revision: {revision or 'local'})")
+    else:
+        launcher = prepare_api_benchmark(job, args, inputs, executable, run)
     print(f"Windows output: {run('wslpath', '-w', output, capture=True)}")
     print(f"WSL artifacts: {job}")
-    summary = dict(dataset=args["dataset"], dataset_revision=revision, task_count=task_count,
-                   model=args["model"], agent=AGENT, attempts=args["attempts"],
-                   concurrency=args["concurrency"], timeout_multiplier=args["timeout_multiplier"],
+    summary = dict(mode=mode, dataset=args["dataset"], model=args["model"], concurrency=args["concurrency"],
                    aisbench_commit=versions["AISBENCH_COMMIT"], harbor_commit=versions["HARBOR_COMMIT"],
                    wsl_artifacts=str(job))
+    if agent_mode:
+        summary.update(dataset_revision=revision, task_count=task_count, agent=AGENT,
+                       attempts=args["attempts"], timeout_multiplier=args["timeout_multiplier"])
+    else:
+        summary.update(dataset_count=args["dataset_count"] or None, output_length=args["output_length"],
+                       api_type=args["api_type"])
+        if mode == "perf":
+            summary.update(request_rate=args["request_rate"])
+            if inputs[0] == "fixed":
+                summary.update(input_length=args["input_length"])
     if args["prepare_only"]:
         summary["status"] = "prepared"
         status = 0
     else:
         work = job / "aisbench"
-        exit_code = run_evaluation(executable, config, work, output / "benchmark.log", key, run_id)
-        summary.update(summarize(work, task_count * args["attempts"]), aisbench_exit_code=exit_code)
-        status = int(bool(exit_code or summary["exceptions"]
-                          or summary["completed_trials"] != summary["expected_trials"]))
+        exit_code = run_evaluation(launcher, job, work, output / "benchmark.log", key, run_id,
+                                   base.hostname)
+        summary["aisbench_exit_code"] = exit_code
+        if agent_mode:
+            summary.update(summarize(work, task_count * args["attempts"]))
+            incomplete = summary["exceptions"] or summary["completed_trials"] != summary["expected_trials"]
+        else:
+            summary["metrics"] = api_results(work, output, mode)
+            incomplete = not summary["metrics"]
+            if mode == "acc":
+                failed = 0
+                for path in work.glob("*/predictions/*/*_failed.jsonl"):
+                    with path.open(encoding="utf-8") as stream:
+                        failed += sum(bool(line.strip()) for line in stream)
+                summary["failed_requests"] = failed
+                incomplete = incomplete or bool(failed)
+        status = int(bool(exit_code or incomplete))
         summary["status"] = "incomplete_or_error" if status else "completed"
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
