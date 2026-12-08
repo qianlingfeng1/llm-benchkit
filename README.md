@@ -15,7 +15,7 @@
 
 - `-Dataset` 接受 `DeepSWE` 或 `DeepSWE-mini`。已有题集时，可用 `-DatasetPath` 指向包含各题子目录的 Windows 或 WSL 路径。
 - API 地址须能从题目容器访问。脚本从 `OPENAI_API_KEY` 读取密钥，未设置时会提示隐藏输入。服务无鉴权时加 `-NoAuth`。
-- `-Distribution` 可以指定 WSL 发行版。加 `-PrepareOnly` 可下载并检查运行环境，不调用模型。
+- `-Distribution` 可以指定 WSL 发行版。`-WslUser` 可以指定具备 Docker 访问权限的 WSL 用户。加 `-PrepareOnly` 可下载并检查运行环境，不调用模型。
 - Windows 结果默认写入当前目录的 `deepswe-results`，包含 `benchmark.log` 和 `summary.json`。完整题目产物保存在 `summary.json` 的 `wsl_artifacts` 所指目录。
 
 运行前需要 x86_64 WSL 2，发行版内有 Python 3.10 或更新版本、Git、curl、tar，以及支持 Compose 和 Buildx 的 Linux Docker。首次运行会联网下载评测框架、题集、Agent 依赖和题目镜像，后续复用 WSL 缓存。模型通过填写的 API 服务访问。

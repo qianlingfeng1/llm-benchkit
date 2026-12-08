@@ -11,6 +11,8 @@ SecureString API key. Defaults to OPENAI_API_KEY or a masked prompt.
 Use -NoAuth for endpoints that accept the EMPTY placeholder.
 .PARAMETER DatasetPath
 Optional Windows or WSL path to an existing directory of Harbor tasks.
+.PARAMETER WslUser
+Optional account in the chosen WSL distribution. This account needs Docker access.
 .PARAMETER PrepareOnly
 Downloads and checks the runtime and dataset without sending model requests.
 .EXAMPLE
@@ -30,6 +32,7 @@ param(
     [double] $TimeoutMultiplier = 1.0,
     [AllowEmptyString()] [string] $LlmCallKwargs = 'temperature=1, top_p=0.95, max_tokens=16384',
     [string] $Distribution,
+    [string] $WslUser,
     [string] $DatasetPath,
     [string] $OutputDirectory = (Join-Path (Get-Location).Path 'deepswe-results'),
     [switch] $PrepareOnly
@@ -54,6 +57,7 @@ $wsl = (Get-Command wsl.exe -ErrorAction SilentlyContinue).Source
 if (-not $wsl) { throw 'WSL is unavailable. Install an x64 Linux distribution with wsl --install.' }
 $wslArgs = @()
 if ($Distribution) { $wslArgs += @('--distribution', $Distribution) }
+if ($WslUser) { $wslArgs += @('--user', $WslUser) }
 $wslArgs += @('--cd', $PSScriptRoot, '--exec')
 $probe = & $wsl @wslArgs uname -rm
 if ($LASTEXITCODE -ne 0 -or ($probe -join '').Trim() -notmatch 'WSL2.*\s+x86_64$') {
@@ -97,7 +101,7 @@ try {
         $_ -and $_ -notmatch '^AICLUSTERHUB_DEEPSWE_INPUT(?:/.*)?$'
     })
     $env:WSLENV = ($wslEnvEntries + 'AICLUSTERHUB_DEEPSWE_INPUT/u') -join ':'
-    & $wsl @wslArgs python3 ./run-deepswe-wsl.py
+    & $wsl @wslArgs python3 -B ./run-deepswe-wsl.py
     $status = $LASTEXITCODE
 } finally {
     $env:AICLUSTERHUB_DEEPSWE_INPUT = $previousInput

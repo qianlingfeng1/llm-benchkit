@@ -59,7 +59,18 @@ def preflight():
     missing = [command for command in ("git", "curl", "tar", "docker") if not shutil.which(command)]
     if missing:
         raise ValueError("Missing WSL commands: " + ", ".join(missing))
-    if run("docker", "info", "--format", "{{.OSType}}", capture=True) != "linux":
+    try:
+        docker_os = run("docker", "info", "--format", "{{.OSType}}", capture=True,
+                        stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.strip()
+        if "permission denied" in detail.lower():
+            raise ValueError(
+                "The selected WSL user cannot access Docker. "
+                "Use -WslUser with an account that has Docker access."
+            ) from error
+        raise ValueError(f"Cannot connect to Docker in WSL: {detail}") from error
+    if docker_os != "linux":
         raise ValueError("Enable Linux Docker Engine access in the selected WSL distribution.")
     run("docker", "compose", "version")
     run("docker", "buildx", "version")
