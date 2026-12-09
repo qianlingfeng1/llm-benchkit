@@ -59,8 +59,15 @@ def run(*args, capture=False, **kwargs):
 
 
 def preflight(agent_mode):
-    if sys.platform != "linux" or platform.machine() not in UV_WHEEL_HASHES or sys.version_info < (3, 10):
+    architecture = platform.machine()
+    if sys.platform != "linux" or architecture not in UV_WHEEL_HASHES or sys.version_info < (3, 10):
         raise ValueError("Use an x86_64 or aarch64 Linux host with Python 3.10 or newer.")
+    if agent_mode and architecture != "x86_64":
+        raise ValueError(
+            f"DeepSWE and DeepSWE-mini Agent evaluations require an x86_64 Linux "
+            f"execution host for their task images; detected {architecture}. "
+            "Run the benchmark on x86_64 and point it at the model API."
+        )
     required = ("git", "curl", "tar", "docker") if agent_mode else ("git", "curl")
     missing = [command for command in required if not shutil.which(command)]
     if missing:
@@ -292,7 +299,8 @@ def summarize(work, expected):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", type=str.lower, choices=("agent", "perf", "acc"), default="agent")
+    parser.add_argument("--mode", type=str.lower, choices=("agent", "perf", "acc"), default="agent",
+                        help="Agent requires x86_64 Linux; perf and acc also support aarch64 Linux")
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--api-base", required=True, help="OpenAI API base URL, typically ending in /v1")
     parser.add_argument("--model", required=True, help="Model ID exposed by the serving API")

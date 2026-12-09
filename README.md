@@ -2,13 +2,15 @@
 
 将整个本仓库放到测评服务器。登录 Linux 后进入仓库目录，运行 `python3 run-benchmark.py`。Python 脚本、AISBench/Harbor 的锁定版本和共享配置都随仓库提供。测评请求、Agent 题目容器和测评产物都由当前登录的 Linux 服务器处理。
 
-服务器需要 x86_64 或 aarch64 Linux、Python 3.10 或更新版本、Git 和 curl。Agent 模式额外需要 tar、当前用户可调用的 Linux Docker、Compose 和 Buildx，以及与执行环境兼容的题目镜像。首次运行会联网安装运行依赖，Agent 模式还会取得题集、Agent 离线包和题目镜像。后续复用 `${XDG_CACHE_HOME:-$HOME/.cache}/aiclusterhub-deepswe`。
+**Agent 模式需要 x86_64 Linux。性能和精度模式支持 x86_64 和 aarch64 Linux。** 三种模式都需要 Python 3.10 或更新版本、Git 和 curl。Agent 模式额外需要 tar，以及当前用户可调用的 Linux Docker、Compose 和 Buildx。首次运行会联网安装运行依赖，Agent 模式还会取得题集、Agent 离线包和题目镜像。后续复用 `${XDG_CACHE_HOME:-$HOME/.cache}/aiclusterhub-deepswe`。
 
 通过 `OPENAI_API_KEY` 环境变量提供模型密钥，或运行时通过终端隐藏输入。服务无鉴权时加 `--no-auth`。`--prepare-only` 只准备题集和运行配置，适合检查执行环境。
 
 离线服务器可以用已安装 AISBench 的 Python 执行脚本，并加 `--use-current-runtime`，直接使用该环境中的运行库。Agent 模式还需要已安装 Harbor，并可用 `--agent-deps-path` 指定与题目镜像系统和架构匹配的离线包目录。运行摘要会标出使用的是当前 Python 环境。
 
 ## Agent 测评
+
+DeepSWE 和 DeepSWE-mini 的正式题目使用 Debian 12 x86_64 容器。启动前可用 `uname -m` 查看**测评机**架构。脚本会在安装依赖、下载题集和启动测评前检查架构，指定本地题集或使用 `--prepare-only` 时也会检查。模型服务可以运行在 ARM64 昇腾服务器上，只要 x86_64 测评机上的题目容器能访问模型 API。
 
 ```bash
 python3 run-benchmark.py --mode agent --dataset DeepSWE-mini \
