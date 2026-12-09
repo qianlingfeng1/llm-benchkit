@@ -1,7 +1,7 @@
-"""WSL worker for run-deepswe-wsl.ps1."""
+"""Run AISBench performance, accuracy, and DeepSWE on the current Linux host."""
 
-import base64
-import fcntl
+import argparse
+import getpass
 import hashlib
 import json
 import math
@@ -41,7 +41,10 @@ from api_benchmark import api_results, check_inputs, prepare_api_benchmark  # no
 AGENT = "mini-swe-agent"
 ARROW_REQUIREMENT = "pyarrow==20.0.0"
 UV_VERSION = "0.9.5"
-UV_WHEEL_HASH = "6507bbbcd788553ec4ad5a96fa19364dc0f58b023e31d79868773559a83ec181"
+UV_WHEEL_HASHES = {
+    "x86_64": "6507bbbcd788553ec4ad5a96fa19364dc0f58b023e31d79868773559a83ec181",
+    "aarch64": "48a3542835d37882ff57d1ff91b757085525d98756712fa61cf9941d3dda8ebf",
+}
 DATASETS = {
     "deepswe": ("deep-swe", DEEPSWE_ROOT),
     "deepswe-mini": ("deep-swe-mini", DEEPSWE_MINI_ROOT),
@@ -56,12 +59,12 @@ def run(*args, capture=False, **kwargs):
 
 
 def preflight(agent_mode):
-    if platform.machine() != "x86_64" or sys.version_info < (3, 10):
-        raise ValueError("Use an x86_64 WSL 2 distribution with Python 3.10 or newer.")
+    if sys.platform != "linux" or platform.machine() not in UV_WHEEL_HASHES or sys.version_info < (3, 10):
+        raise ValueError("Use an x86_64 or aarch64 Linux host with Python 3.10 or newer.")
     required = ("git", "curl", "tar", "docker") if agent_mode else ("git", "curl")
     missing = [command for command in required if not shutil.which(command)]
     if missing:
-        raise ValueError("Missing WSL commands: " + ", ".join(missing))
+        raise ValueError("Missing Linux commands: " + ", ".join(missing))
     if not agent_mode:
         return
     try:
@@ -71,26 +74,19 @@ def preflight(agent_mode):
         detail = error.stderr.strip()
         if "permission denied" in detail.lower():
             raise ValueError(
-                "The selected WSL user cannot access Docker. "
-                "Use -WslUser with an account that has Docker access."
+                "The current Linux user cannot access Docker. Use an account with Docker access."
             ) from error
-        raise ValueError(f"Cannot connect to Docker in WSL: {detail}") from error
+        raise ValueError(f"Cannot connect to Docker on the Linux host: {detail}") from error
     if docker_os != "linux":
-        raise ValueError("Enable Linux Docker Engine access in the selected WSL distribution.")
+        raise ValueError("Enable Linux Docker Engine access for the current user.")
     run("docker", "compose", "version")
     run("docker", "buildx", "version")
-
-
-def wsl_path(path):
-    if path.startswith("/"):
-        return Path(path).resolve()
-    return Path(run("wslpath", "-a", "-u", path, capture=True)).resolve()
 
 
 def prepare_dataset(cache, root, local_path):
     acquisition = find_harbor_dataset_acquisition(root)
     if local_path:
-        dataset = wsl_path(local_path)
+        dataset = Path(local_path).expanduser().resolve()
     else:
         checkout = cache / acquisition.target_dir_name
         if not checkout.exists():
@@ -114,16 +110,18 @@ def prepare_dataset(cache, root, local_path):
 
 
 def prepare_uv(cache):
-    uv = cache / f"uv-{UV_VERSION}"
+    architecture = platform.machine()
+    expected_hash = UV_WHEEL_HASHES[architecture]
+    uv = cache / f"uv-{UV_VERSION}-{architecture}"
     if uv.is_file():
         return uv
     with urllib.request.urlopen(f"https://pypi.org/pypi/uv/{UV_VERSION}/json", timeout=30) as response:
         packages = json.load(response)["urls"]
-    url = next(package["url"] for package in packages if package["digests"]["sha256"] == UV_WHEEL_HASH)
+    url = next(package["url"] for package in packages if package["digests"]["sha256"] == expected_hash)
     with TemporaryDirectory(dir=cache) as staging:
         wheel = Path(staging) / "uv.whl"
         run("curl", "-fsSL", "--retry", "3", "-o", wheel, url)
-        if hashlib.sha256(wheel.read_bytes()).hexdigest() != UV_WHEEL_HASH:
+        if hashlib.sha256(wheel.read_bytes()).hexdigest() != expected_hash:
             raise ValueError("uv wheel checksum mismatch.")
         with zipfile.ZipFile(wheel) as archive:
             member = next(name for name in archive.namelist() if name.endswith(".data/scripts/uv"))
@@ -147,8 +145,12 @@ def prepare_runtime(cache, versions):
     uv = prepare_uv(cache)
     run(uv, "venv", "--python", "3.12", "--seed", "--clear", venv)
     pip = (venv / "bin" / "python", "-m", "pip")
-    wheel = f"torch-{versions['TORCH_VERSION']}-cp312-cp312-manylinux_2_28_x86_64.whl"
-    torch_base = "https://aisbench.obs.cn-north-4.myhuaweicloud.com/images/benchmark/dependencies/"
+    architecture = platform.machine()
+    wheel = f"torch-{versions['TORCH_VERSION']}-cp312-cp312-manylinux_2_28_{architecture}.whl"
+    if architecture == "aarch64":
+        torch_base = "https://download.pytorch.org/whl/cpu/"
+    else:
+        torch_base = "https://aisbench.obs.cn-north-4.myhuaweicloud.com/images/benchmark/dependencies/"
     run(*pip, "install", torch_base + quote(wheel))
     with TemporaryDirectory(dir=runtime) as staging:
         source = Path(staging)
@@ -175,12 +177,13 @@ def prepare_runtime(cache, versions):
     return executable
 
 
-def prepare_api_runtime(executable):
-    python = executable.parent / "python"
+def prepare_api_runtime(python, *, install_missing):
     check = "import ais_bench.benchmark.datasets.custom"
     try:
         run(python, "-c", check, stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as error:
+        if not install_missing:
+            raise ValueError(f"The current Python cannot load AISBench datasets: {error.stderr.strip()}") from error
         # Runtime caches created before API modes were added may contain an
         # Arrow wheel that requires NumPy 2, while AISBench requires NumPy 1.
         run(python, "-m", "pip", "install", ARROW_REQUIREMENT)
@@ -287,31 +290,97 @@ def summarize(work, expected):
     )
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", type=str.lower, choices=("agent", "perf", "acc"), default="agent")
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--api-base", required=True, help="OpenAI API base URL, typically ending in /v1")
+    parser.add_argument("--model", required=True, help="Model ID exposed by the serving API")
+    parser.add_argument("--no-auth", action="store_true", help="Use an endpoint that requires no API key")
+    parser.add_argument("--dataset-path", help="Dataset file or directory on this Linux host")
+    parser.add_argument("--tokenizer-path", help="Tokenizer directory on this Linux host (required for perf)")
+    parser.add_argument("--agent-deps-path", help="Existing directory of Agent bundles for the task images")
+    parser.add_argument("--attempts", type=int, default=1)
+    parser.add_argument("--concurrency", type=int, help="Defaults to 5 for agent, 60 for perf and acc")
+    parser.add_argument("--timeout-multiplier", type=float, default=1.0)
+    parser.add_argument("--llm-call-kwargs", help="Generation parameters, e.g. 'temperature=0, top_p=0.95'")
+    parser.add_argument("--input-length", type=int, default=2048)
+    parser.add_argument("--output-length", type=int, default=2048)
+    parser.add_argument("--dataset-count", type=int, help="Defaults to 120 for fixed perf, otherwise all")
+    parser.add_argument("--request-rate", type=float, default=0, help="Requests per second, 0 for unlimited")
+    parser.add_argument("--api-type", type=str.lower, choices=("chat", "completion"), default="chat")
+    parser.add_argument("--warmup", action="store_true")
+    parser.add_argument("--output-directory", default="deepswe-results", help="Parent directory on this Linux host")
+    parser.add_argument("--use-current-runtime", action="store_true",
+                        help="Use AISBench installed in the current Python without installing runtime packages")
+    parser.add_argument("--prepare-only", action="store_true", help="Prepare the run without making model requests")
+    args = parser.parse_args()
+    if args.mode == "agent" and args.dataset.lower() not in DATASETS:
+        parser.error("--dataset must be DeepSWE or DeepSWE-mini for agent mode")
+    if args.mode != "agent" and args.agent_deps_path:
+        parser.error("--agent-deps-path requires --mode agent")
+    if args.concurrency is None:
+        args.concurrency = 5 if args.mode == "agent" else 60
+    if args.dataset_count is None:
+        args.dataset_count = 120 if args.mode == "perf" and args.dataset.lower() == "fixed" else 0
+    if args.llm_call_kwargs is None:
+        args.llm_call_kwargs = {
+            "agent": "temperature=1, top_p=0.95, max_tokens=16384",
+            "perf": "temperature=0",
+            "acc": "temperature=0.6, top_p=0.95",
+        }[args.mode]
+    if min(args.attempts, args.concurrency, args.input_length, args.output_length) < 1:
+        parser.error("attempts, concurrency, input length, and output length must be positive")
+    if args.dataset_count < 0 or not math.isfinite(args.request_rate) or args.request_rate < 0:
+        parser.error("dataset count and request rate must be finite and nonnegative")
+    if not math.isfinite(args.timeout_multiplier) or args.timeout_multiplier < 0.1:
+        parser.error("--timeout-multiplier must be finite and at least 0.1")
+    try:
+        base = urlsplit(args.api_base)
+        port = base.port
+    except ValueError as error:
+        parser.error(str(error))
+    if (base.scheme not in {"http", "https"} or not base.hostname or port == 0 or
+            base.username is not None or base.query or base.fragment or
+            base.path.rstrip("/").endswith("/completions") or
+            any(char.isspace() or char in '"\\' for char in args.api_base)):
+        parser.error("--api-base must be an HTTP(S) API base URL such as http://model-host:8000/v1")
+    if not args.model or any(char.isspace() or char in '"\\' for char in args.model):
+        parser.error("--model must be the service model ID without spaces or quotes")
+    return vars(args), base
+
+
 def main():
-    args = json.loads(base64.b64decode(os.environ.pop("AICLUSTERHUB_DEEPSWE_INPUT")))
-    key = args.pop("api_key")
-    # The incoming key is only available to the AISBench process, not downloads or git.
-    os.environ.pop("OPENAI_API_KEY", None)
-    mode = args.get("mode", "agent")
+    args, base = parse_args()
+    mode = args["mode"]
     agent_mode = mode == "agent"
     if agent_mode:
         task_name, root = DATASETS[args["dataset"].lower()]
     else:
-        inputs = check_inputs(args, wsl_path)
+        inputs = check_inputs(args)
         task_name = f"{mode}-{inputs[0]}"
-    base = urlsplit(args["api_base"])
     if agent_mode and base.hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
-        raise ValueError("Use a URL reachable from Docker, such as host.docker.internal on Docker Desktop.")
-    if not math.isfinite(args["timeout_multiplier"]) or args["timeout_multiplier"] < 0.1:
-        raise ValueError("TimeoutMultiplier must be finite and at least 0.1.")
-    if any(char.isspace() or char in '"\\' for char in args["model"]):
-        raise ValueError("Use the exact service model ID without spaces or quotes.")
-    if any(char.isspace() or char in '"\\' for char in args["api_base"]):
-        raise ValueError("Percent-encode spaces and quotes in the API base URL.")
+        raise ValueError("Use a model API URL reachable from the Docker task containers.")
     parse_terminal_llm_kwargs(args["llm_call_kwargs"])
     preflight(agent_mode)
 
-    cache = Path.home() / ".cache" / "aiclusterhub-deepswe"
+    import fcntl
+
+    # Only the AISBench child process receives the model key.
+    key = os.environ.pop("OPENAI_API_KEY", "")
+    if args["prepare_only"]:
+        key = ""
+    elif args["no_auth"]:
+        key = "EMPTY"
+    elif not key.strip():
+        if not sys.stdin.isatty():
+            raise ValueError("Set OPENAI_API_KEY for unattended runs, or use --no-auth.")
+        key = getpass.getpass("OpenAI-compatible API key: ")
+        if not key.strip():
+            raise ValueError("Supply an API key or use --no-auth.")
+
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache = cache_home / "aiclusterhub-deepswe"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     versions = dict(
         line.split("=", 1)
@@ -322,28 +391,41 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if agent_mode:
             dataset, revision, task_count = prepare_dataset(cache, root, args["dataset_path"])
-        executable = prepare_runtime(cache, versions)
+        existing_runtime = args["use_current_runtime"]
+        python = Path(sys.executable) if existing_runtime else prepare_runtime(cache, versions).parent / "python"
         if agent_mode:
-            deps = prepare_agent(cache)
+            if existing_runtime:
+                run(python, "-c", "from ais_bench.benchmark.tasks.custom_tasks.harbor_agent_task import HarborAgentTask")
+            if args["agent_deps_path"]:
+                deps = Path(args["agent_deps_path"]).expanduser().resolve()
+                if not list(deps.glob(f"{AGENT}-*.tar.gz")):
+                    raise ValueError(f"No {AGENT} offline bundles found in {deps}")
+            else:
+                deps = prepare_agent(cache)
         else:
-            prepare_api_runtime(executable)
+            prepare_api_runtime(python, install_missing=not existing_runtime)
 
     run_id = f"{task_name}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-    output = wsl_path(args["output_directory"]) / run_id
-    output.mkdir(parents=True)
-    job = cache / "runs" / run_id
-    job.mkdir(mode=0o700, parents=True)
+    output = Path(args["output_directory"]).expanduser().resolve() / run_id
+    output.mkdir(mode=0o700, parents=True)
+    job = output / "runtime"
+    job.mkdir(mode=0o700)
+    work = job / "aisbench"
+    print(f"Output directory: {output}", flush=True)
     if agent_mode:
         config = write_config(job, task_name, dataset, deps, args)
-        launcher = [executable, config, "--mode", "agent", "--debug"]
+        launcher = [
+            python, "-B", "-c", "from ais_bench.benchmark.cli.main import main; raise SystemExit(main())",
+            config, "--mode", "agent", "--debug",
+        ]
         print(f"Dataset: {dataset} ({task_count} tasks; revision: {revision or 'local'})")
     else:
-        launcher = prepare_api_benchmark(job, args, inputs, executable, run)
-    print(f"Windows output: {run('wslpath', '-w', output, capture=True)}")
-    print(f"WSL artifacts: {job}")
+        launcher = prepare_api_benchmark(job, args, inputs, python, run)
     summary = dict(mode=mode, dataset=args["dataset"], model=args["model"], concurrency=args["concurrency"],
-                   aisbench_commit=versions["AISBENCH_COMMIT"], harbor_commit=versions["HARBOR_COMMIT"],
-                   wsl_artifacts=str(job))
+                   aisbench_commit=None if existing_runtime else versions["AISBENCH_COMMIT"],
+                   harbor_commit=None if existing_runtime else versions["HARBOR_COMMIT"],
+                   runtime_python=str(python), runtime_source="current_python" if existing_runtime else "pinned",
+                   raw_artifacts=str(work) if not args["prepare_only"] else None)
     if agent_mode:
         summary.update(dataset_revision=revision, task_count=task_count, agent=AGENT,
                        attempts=args["attempts"], timeout_multiplier=args["timeout_multiplier"])
@@ -358,7 +440,6 @@ def main():
         summary["status"] = "prepared"
         status = 0
     else:
-        work = job / "aisbench"
         exit_code = run_evaluation(launcher, job, work, output / "benchmark.log", key, run_id,
                                    base.hostname)
         summary["aisbench_exit_code"] = exit_code

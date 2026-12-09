@@ -47,12 +47,12 @@ class PerformanceCompletion(_EnvironmentKey, VLLMCustomAPIStream):
 '''
 
 
-def check_inputs(args, wsl_path):
+def check_inputs(args):
     mode = args["mode"]
     dataset = args["dataset"].lower().replace("-", "_")
     dataset = "gsm8k_acc" if mode == "acc" and dataset == "gsm8k" else dataset
-    source = wsl_path(args["dataset_path"]) if args["dataset_path"] else None
-    tokenizer = wsl_path(args["tokenizer_path"]) if args["tokenizer_path"] else None
+    source = Path(args["dataset_path"]).expanduser().resolve() if args["dataset_path"] else None
+    tokenizer = Path(args["tokenizer_path"]).expanduser().resolve() if args["tokenizer_path"] else None
     if mode == "perf" and tokenizer is None:
         raise ValueError("Performance mode requires -TokenizerPath for the AISBench summarizer.")
     if tokenizer is not None and not tokenizer.is_dir():
@@ -65,7 +65,7 @@ def check_inputs(args, wsl_path):
             raise ValueError("Use -Dataset Custom for an existing JSONL or CSV file.")
     else:
         if source is None or not source.exists():
-            raise ValueError("Set -DatasetPath to the dataset file or directory on Windows or WSL.")
+            raise ValueError("Set -DatasetPath to a Windows upload or an existing remote Linux path.")
         if dataset == "custom":
             if not source.is_file() or source.suffix.lower() not in {".csv", ".jsonl"}:
                 raise ValueError("A custom dataset must be a .jsonl or .csv file.")
@@ -84,7 +84,7 @@ def check_inputs(args, wsl_path):
     return dataset, source, native, tokenizer
 
 
-def prepare_api_benchmark(job, args, inputs, executable, run):
+def prepare_api_benchmark(job, args, inputs, python, run):
     dataset, source, native, tokenizer = inputs
     mode = args["mode"]
     configs = job / "configs"
@@ -107,7 +107,6 @@ def prepare_api_benchmark(job, args, inputs, executable, run):
             type="ais_bench.benchmark.utils.postprocess.model_postprocessors.extract_non_reasoning_content"
         )
     (models / "wsl_api.py").write_text(f"models = {[model]!r}\n", encoding="utf-8")
-    python = executable.parent / "python"
     if dataset == "fixed":
         source = job / "fixed.jsonl"
         run(python, "-B", __file__, "fixed", tokenizer, source, str(args["input_length"]),
