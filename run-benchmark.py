@@ -36,7 +36,7 @@ from app.shared.harbor_agent_network import (  # noqa: E402
     _render_harbor_ownership_compose,
 )
 from app.shared.terminal_agent_runtime import TERMINALBENCH_AGENT_DEPS_BASE_URL  # noqa: E402
-from api_benchmark import api_results, check_inputs, prepare_api_benchmark  # noqa: E402
+from api_benchmark import FIXED_LENGTH_DATASETS, api_results, check_inputs, prepare_api_benchmark  # noqa: E402
 
 AGENT = "mini-swe-agent"
 ARROW_REQUIREMENT = "pyarrow==20.0.0"
@@ -305,16 +305,18 @@ def parse_args():
     parser.add_argument("--api-base", required=True, help="OpenAI API base URL, typically ending in /v1")
     parser.add_argument("--model", required=True, help="Model ID exposed by the serving API")
     parser.add_argument("--no-auth", action="store_true", help="Use an endpoint that requires no API key")
-    parser.add_argument("--dataset-path", help="Dataset file or directory on this Linux host")
+    parser.add_argument("--dataset-path", help="Local dataset file or directory. GSM8K perf defaults to bundled questions")
     parser.add_argument("--tokenizer-path", help="Tokenizer directory on this Linux host (required for perf)")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Allow custom Python code from a trusted tokenizer directory for GSM8K perf")
     parser.add_argument("--agent-deps-path", help="Existing directory of Agent bundles for the task images")
     parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--concurrency", type=int, help="Defaults to 5 for agent, 60 for perf and acc")
     parser.add_argument("--timeout-multiplier", type=float, default=1.0)
     parser.add_argument("--llm-call-kwargs", help="Generation parameters, e.g. 'temperature=0, top_p=0.95'")
-    parser.add_argument("--input-length", type=int, default=2048)
-    parser.add_argument("--output-length", type=int, default=2048)
-    parser.add_argument("--dataset-count", type=int, help="Defaults to 120 for fixed perf, otherwise all")
+    parser.add_argument("--input-length", type=int, default=2048, help="Prompt tokens for Fixed or GSM8K perf (2048)")
+    parser.add_argument("--output-length", type=int, default=2048, help="Maximum output tokens (2048)")
+    parser.add_argument("--dataset-count", type=int, help="Defaults to 120 for Fixed or GSM8K perf, otherwise all")
     parser.add_argument("--request-rate", type=float, default=0, help="Requests per second, 0 for unlimited")
     parser.add_argument("--api-type", type=str.lower, choices=("chat", "completion"), default="chat")
     parser.add_argument("--warmup", action="store_true")
@@ -327,10 +329,12 @@ def parse_args():
         parser.error("--dataset must be DeepSWE or DeepSWE-mini for agent mode")
     if args.mode != "agent" and args.agent_deps_path:
         parser.error("--agent-deps-path requires --mode agent")
+    if args.trust_remote_code and (args.mode != "perf" or args.dataset.lower() != "gsm8k"):
+        parser.error("--trust-remote-code requires --mode perf --dataset GSM8K")
     if args.concurrency is None:
         args.concurrency = 5 if args.mode == "agent" else 60
     if args.dataset_count is None:
-        args.dataset_count = 120 if args.mode == "perf" and args.dataset.lower() == "fixed" else 0
+        args.dataset_count = 120 if args.mode == "perf" and args.dataset.lower() in FIXED_LENGTH_DATASETS else 0
     if args.llm_call_kwargs is None:
         args.llm_call_kwargs = {
             "agent": "temperature=1, top_p=0.95, max_tokens=16384",
@@ -428,7 +432,7 @@ def main():
         ]
         print(f"Dataset: {dataset} ({task_count} tasks; revision: {revision or 'local'})")
     else:
-        launcher = prepare_api_benchmark(job, args, inputs, python, run)
+        launcher = prepare_api_benchmark(job, args, inputs, python, run, cache)
     summary = dict(mode=mode, dataset=args["dataset"], model=args["model"], concurrency=args["concurrency"],
                    aisbench_commit=None if existing_runtime else versions["AISBENCH_COMMIT"],
                    harbor_commit=None if existing_runtime else versions["HARBOR_COMMIT"],
@@ -442,8 +446,11 @@ def main():
                        api_type=args["api_type"])
         if mode == "perf":
             summary.update(request_rate=args["request_rate"])
-            if inputs[0] == "fixed":
+            if inputs[0] in FIXED_LENGTH_DATASETS:
                 summary.update(input_length=args["input_length"])
+            if inputs[0] == "gsm8k":
+                summary.update(dataset_path=str(inputs[1]), generated_dataset=str(job / "gsm8k" / "test.jsonl"),
+                               tokenizer_path=str(inputs[3]), trust_remote_code=args["trust_remote_code"])
     if args["prepare_only"]:
         summary["status"] = "prepared"
         status = 0

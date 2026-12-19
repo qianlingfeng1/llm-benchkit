@@ -14,6 +14,8 @@ from app.shared.aisbench_config_template import (
     parse_terminal_llm_kwargs,
 )
 
+FIXED_LENGTH_DATASETS = {"fixed", "gsm8k"}
+
 
 MODEL_MODULE = EXTERNAL_VL_CHAT_MODULE_SOURCE + '''
 import os
@@ -54,14 +56,24 @@ def check_inputs(args):
     source = Path(args["dataset_path"]).expanduser().resolve() if args["dataset_path"] else None
     tokenizer = Path(args["tokenizer_path"]).expanduser().resolve() if args["tokenizer_path"] else None
     if mode == "perf" and tokenizer is None:
-        raise ValueError("Performance mode requires -TokenizerPath for the AISBench summarizer.")
+        raise ValueError("Performance mode requires --tokenizer-path.")
     if tokenizer is not None and not tokenizer.is_dir():
-        raise ValueError("-TokenizerPath must point to a local tokenizer directory.")
+        raise ValueError("--tokenizer-path must point to a local tokenizer directory.")
     native = None
-    if mode == "perf" and dataset == "fixed":
+    if mode == "perf" and dataset in FIXED_LENGTH_DATASETS:
         if not args["dataset_count"]:
-            raise ValueError("Fixed performance requires a positive -DatasetCount.")
-        if source:
+            raise ValueError("Fixed-length performance requires a positive --dataset-count.")
+        if dataset == "gsm8k":
+            # The catalog groups both normal and shared-prefix runs under prefix_cache.
+            spec, _ = resolve_dataset_and_mode(dataset, "prefix_cache")
+            native = spec.benchmark_dataset_name(mode)
+            source = source or spec.raw_path
+            if source.is_dir():
+                source = source / ("GSM8K.jsonl" if (source / "GSM8K.jsonl").is_file() else "test.jsonl")
+            if not source.is_file() or source.suffix.lower() != ".jsonl":
+                raise ValueError(f"Missing GSM8K JSONL file at {source}. Set --dataset-path to a JSONL file "
+                                 "or a directory containing GSM8K.jsonl or test.jsonl.")
+        elif source:
             raise ValueError("Use -Dataset Custom for an existing JSONL or CSV file.")
     else:
         if source is None or not source.exists():
@@ -74,7 +86,7 @@ def check_inputs(args):
                        "textvqa", "mmmu", "mmmu_pro"} if mode == "acc" else {"textvqa"}
             if dataset not in allowed:
                 raise ValueError(f"Unsupported {mode} dataset. Choose from: {', '.join(sorted(allowed))}, Custom"
-                                 + (", Fixed." if mode == "perf" else "."))
+                                 + (", Fixed, GSM8K." if mode == "perf" else "."))
             spec, _ = resolve_dataset_and_mode(dataset, "raw_copy")
             # The file-based TextVQA template uses the same image conversion
             # at the transport layer for streaming and regular requests.
@@ -84,7 +96,7 @@ def check_inputs(args):
     return dataset, source, native, tokenizer
 
 
-def prepare_api_benchmark(job, args, inputs, python, run):
+def prepare_api_benchmark(job, args, inputs, python, run, cache):
     dataset, source, native, tokenizer = inputs
     mode = args["mode"]
     configs = job / "configs"
@@ -94,15 +106,17 @@ def prepare_api_benchmark(job, args, inputs, python, run):
     api_class = ("AccuracyChat" if mode == "acc"
                  else "PerformanceCompletion" if args["api_type"] == "completion" else "PerformanceChat")
     generation = parse_terminal_llm_kwargs(args["llm_call_kwargs"])
-    if dataset == "fixed":
+    if dataset in FIXED_LENGTH_DATASETS:
         generation.setdefault("ignore_eos", True)
+    if dataset == "gsm8k":
+        generation.setdefault("temperature", 0)
     model = dict(type=f"wsl_aisbench_api.{api_class}", attr="service", abbr="wsl-api",
                  path=str(tokenizer) if tokenizer else "", model=args["model"],
                  request_rate=args["request_rate"] if mode == "perf" else 0,
                  use_timestamp=False, retry=2, url=args["api_base"].rstrip("/"),
                  max_out_len=args["output_length"], batch_size=args["concurrency"],
-                 trust_remote_code=False, generation_kwargs=generation)
-    if mode == "acc":
+                 trust_remote_code=args["trust_remote_code"], generation_kwargs=generation)
+    if mode == "acc" or dataset == "gsm8k":
         model["pred_postprocessor"] = dict(
             type="ais_bench.benchmark.utils.postprocess.model_postprocessors.extract_non_reasoning_content"
         )
@@ -111,12 +125,18 @@ def prepare_api_benchmark(job, args, inputs, python, run):
         source = job / "fixed.jsonl"
         run(python, "-B", __file__, "fixed", tokenizer, source, str(args["input_length"]),
             str(args["output_length"]), str(args["dataset_count"]))
+    elif dataset == "gsm8k":
+        split_dir = job / "gsm8k"
+        run(python, "-B", Path(__file__).with_name("gsm8k_perf.py"), source, tokenizer, split_dir,
+            cache / "gsm8k", str(args["input_length"]), str(args["dataset_count"]),
+            *(["--trust-remote-code"] if args["trust_remote_code"] else []))
+        source = split_dir
     dataset_configs = configs / "datasets"
     dataset_configs.mkdir()
     run(python, "-B", __file__, "dataset", native or "custom", source,
         dataset_configs / "wsl_dataset.py", mode)
     options = ["--config-dir", configs, "--models", "wsl_api", "--datasets", "wsl_dataset", "--debug"]
-    if args["dataset_count"]:
+    if args["dataset_count"] and dataset != "gsm8k":
         options.extend(["--num-prompts", str(args["dataset_count"])])
     if not args["warmup"]:
         options.extend(["--num-warmups", "0"])

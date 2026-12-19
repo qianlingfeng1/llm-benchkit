@@ -24,6 +24,25 @@ python3 run-benchmark.py --mode agent --dataset DeepSWE-mini \
 
 ## 性能测试
 
+### GSM8K 定长压测
+
+下面的命令使用极光原版的普通定长模式，输入 128K（131072 token），输出 1024 token，共 128 条请求，并发 32。示例假设服务无鉴权。
+
+```bash
+python3 run-benchmark.py --mode perf --dataset GSM8K \
+  --tokenizer-path /data/tokenizer \
+  --api-base 'http://model-host:8000/v1' --model 'your-model-id' --no-auth \
+  --input-length 131072 --output-length 1024 --dataset-count 128 \
+  --concurrency 32 --request-rate 0
+```
+
+- 仓库内置 [GSM8K 测试集](https://github.com/openai/grade-school-math/blob/master/grade_school_math/data/test.jsonl) 的 1319 条题目（[许可](shared/aisbench/perf/fixed/prefix_cache/raw/LICENSE)）。也可以用 `--dataset-path` 指定包含 `question` 的 JSONL 文件，或指定含 `GSM8K.jsonl` 或 `test.jsonl` 的目录，优先读取前者。
+- 每条请求有放回地随机抽取一道题。用服务对应的 tokenizer 编码，不添加特殊 token，将同一道题的 token 序列重复并截到目标长度，解码后重新编码检查，长度有偏差时再校正一次。使用 AISBench 的 `gsm8k_gen_0_shot_cot_str_perf` 模板，仅发送题目。此模式不构造共享前缀，默认跳过预热。
+- 默认输入和输出均为 2048 token，120 条请求，并发 60。默认使用流式 Chat，可加 `--api-type completion`。输出通过 `max_tokens`、`temperature=0` 和 `ignore_eos=True` 控制。服务需要支持 `ignore_eos`，上下文窗口需容纳输入、模板开销和输出。输入长度按加模板前的文本计算，实际收发 token 数以服务返回的 usage 为准。
+- 相同题库、tokenizer、输入长度和条数会复用已生成的题目，调整输出长度或并发不会重新抽题。加 `--prepare-only` 可先检查结果目录下的 `runtime/gsm8k/test.jsonl` 和 `runtime/configs/models/wsl_api.py`。若本地 tokenizer 依赖自定义 Python 代码，确认来源可信后加 `--trust-remote-code`。
+
+### 其他性能数据集
+
 ```bash
 python3 run-benchmark.py --mode perf --dataset Custom \
   --dataset-path /data/requests.jsonl --tokenizer-path /data/tokenizer \
