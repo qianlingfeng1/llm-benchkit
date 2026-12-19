@@ -37,6 +37,7 @@ from app.shared.harbor_agent_network import (  # noqa: E402
 )
 from app.shared.terminal_agent_runtime import TERMINALBENCH_AGENT_DEPS_BASE_URL  # noqa: E402
 from api_benchmark import FIXED_LENGTH_DATASETS, api_results, check_inputs, prepare_api_benchmark  # noqa: E402
+import prefix_cache  # noqa: E402
 
 AGENT = "mini-swe-agent"
 ARROW_REQUIREMENT = "pyarrow==20.0.0"
@@ -324,6 +325,7 @@ def parse_args():
     parser.add_argument("--use-current-runtime", action="store_true",
                         help="Use AISBench installed in the current Python without installing runtime packages")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare the run without making model requests")
+    prefix_cache.add_arguments(parser)
     args = parser.parse_args()
     if args.mode == "agent" and args.dataset.lower() not in DATASETS:
         parser.error("--dataset must be DeepSWE or DeepSWE-mini for agent mode")
@@ -359,6 +361,10 @@ def parse_args():
         parser.error("--api-base must be an HTTP(S) API base URL such as http://model-host:8000/v1")
     if not args.model or any(char.isspace() or char in '"\\' for char in args.model):
         parser.error("--model must be the service model ID without spaces or quotes")
+    try:
+        args.prefix_cache = prefix_cache.options(args, base)
+    except ValueError as error:
+        parser.error(str(error))
     return vars(args), base
 
 
@@ -423,6 +429,8 @@ def main():
     job = output / "runtime"
     job.mkdir(mode=0o700)
     work = job / "aisbench"
+    prefix = args["prefix_cache"]
+    warmup_launcher = None
     print(f"Output directory: {output}", flush=True)
     if agent_mode:
         config = write_config(job, task_name, dataset, deps, args)
@@ -433,6 +441,9 @@ def main():
         print(f"Dataset: {dataset} ({task_count} tasks; revision: {revision or 'local'})")
     else:
         launcher = prepare_api_benchmark(job, args, inputs, python, run, cache)
+        if prefix and prefix["prefix_test"]:
+            warmup_launcher = prepare_api_benchmark(job / "prefix_warmup", args, inputs, python, run, cache,
+                                                    prefix_warmup=True)
     summary = dict(mode=mode, dataset=args["dataset"], model=args["model"], concurrency=args["concurrency"],
                    aisbench_commit=None if existing_runtime else versions["AISBENCH_COMMIT"],
                    harbor_commit=None if existing_runtime else versions["HARBOR_COMMIT"],
@@ -451,9 +462,18 @@ def main():
             if inputs[0] == "gsm8k":
                 summary.update(dataset_path=str(inputs[1]), generated_dataset=str(job / "gsm8k" / "test.jsonl"),
                                tokenizer_path=str(inputs[3]), trust_remote_code=args["trust_remote_code"])
+    if prefix:
+        prefix_file = job / "prefix_warmup" / "gsm8k" / "test.jsonl"
+        summary.update(prefix_cache=prefix, generated_prefix=str(prefix_file),
+                       prefix_ids=json.loads((job / "gsm8k" / "prefix_ids.json").read_text()))
     if args["prepare_only"]:
         summary["status"] = "prepared"
         status = 0
+    elif prefix:
+        def evaluate(command, phase_job, log):
+            return run_evaluation(command, phase_job, phase_job / "aisbench", log, key, run_id, base.hostname)
+
+        status = prefix_cache.run_phases(output, summary, warmup_launcher, launcher, evaluate)
     else:
         exit_code = run_evaluation(launcher, job, work, output / "benchmark.log", key, run_id,
                                    base.hostname)

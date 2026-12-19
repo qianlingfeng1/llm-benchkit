@@ -96,9 +96,12 @@ def check_inputs(args):
     return dataset, source, native, tokenizer
 
 
-def prepare_api_benchmark(job, args, inputs, python, run, cache):
+def prepare_api_benchmark(job, args, inputs, python, run, cache, *, prefix_warmup=False):
     dataset, source, native, tokenizer = inputs
     mode = args["mode"]
+    prefix = args.get("prefix_cache")
+    if prefix_warmup:
+        args = dict(args, concurrency=prefix["dp"], output_length=1, request_rate=0)
     configs = job / "configs"
     models = configs / "models"
     models.mkdir(parents=True)
@@ -127,9 +130,13 @@ def prepare_api_benchmark(job, args, inputs, python, run, cache):
             str(args["output_length"]), str(args["dataset_count"]))
     elif dataset == "gsm8k":
         split_dir = job / "gsm8k"
-        run(python, "-B", Path(__file__).with_name("gsm8k_perf.py"), source, tokenizer, split_dir,
-            cache / "gsm8k", str(args["input_length"]), str(args["dataset_count"]),
-            *(["--trust-remote-code"] if args["trust_remote_code"] else []))
+        if not prefix_warmup:
+            flags = ["--trust-remote-code"] if args["trust_remote_code"] else []
+            if prefix:
+                session = [args["api_base"].rstrip("/"), args["model"], prefix["session"]]
+                flags.extend(["--prefix-config", json.dumps(dict(prefix, session=session))])
+            run(python, "-B", Path(__file__).with_name("gsm8k_perf.py"), source, tokenizer, split_dir,
+                cache / "gsm8k", str(args["input_length"]), str(args["dataset_count"]), *flags)
         source = split_dir
     dataset_configs = configs / "datasets"
     dataset_configs.mkdir()
