@@ -115,7 +115,7 @@ class PrefixTests(unittest.TestCase):
             run = Mock()
             command = api_benchmark.prepare_api_benchmark(job, args, inputs, sys.executable, run,
                                                            self.root / "cache", prefix_warmup=warm)
-            model, = runpy.run_path(str(job / "configs/models/wsl_api.py"))["models"]
+            model, = runpy.run_path(str(job / "configs/models/llm_benchkit_api.py"))["models"]
             self.assertEqual((model["batch_size"], model["request_rate"], model["max_out_len"]), expected)
             self.assertEqual(run.call_args.args[5], job / "gsm8k")
             self.assertEqual(run.call_count, 1 if warm else 2)
@@ -157,7 +157,7 @@ class PrefixTests(unittest.TestCase):
 
         def evaluate(command, job, log):
             count = 4 if command == "warm" else 5
-            folder = job / "aisbench/experiment/performances/wsl-api"
+            folder = job / "aisbench/experiment/performances/llm-benchkit-api"
             folder.mkdir(parents=True)
             report = {"Total Requests": {"total": count}, "Success Requests": {"total": count},
                       "Failed Requests": {"total": 0}, "Output Token Throughput": {"total": "800 token/s"}}

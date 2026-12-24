@@ -60,8 +60,8 @@ class Gsm8kPerfTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[0].args[3:6], (self.source, self.tokenizer, self.root / "gsm8k"))
         self.assertEqual(run.call_args_list[0].args[-2:], ("131072", "3"))
         self.assertEqual(run.call_args.args[4:6], (inputs[2], self.root / "gsm8k"))
-        model, = runpy.run_path(str(self.root / "configs/models/wsl_api.py"))["models"]
-        self.assertEqual(model["type"], "wsl_aisbench_api.PerformanceCompletion")
+        model, = runpy.run_path(str(self.root / "configs/models/llm_benchkit_api.py"))["models"]
+        self.assertEqual(model["type"], "llm_benchkit_aisbench_api.PerformanceCompletion")
         self.assertEqual(model["max_out_len"], 1024)
         self.assertEqual(model["generation_kwargs"], {"temperature": 0, "ignore_eos": True})
         self.assertIn("--num-warmups", cmd)

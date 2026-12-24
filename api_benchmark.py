@@ -105,7 +105,7 @@ def prepare_api_benchmark(job, args, inputs, python, run, cache, *, prefix_warmu
     configs = job / "configs"
     models = configs / "models"
     models.mkdir(parents=True)
-    (job / "wsl_aisbench_api.py").write_text(MODEL_MODULE, encoding="utf-8")
+    (job / "llm_benchkit_aisbench_api.py").write_text(MODEL_MODULE, encoding="utf-8")
     api_class = ("AccuracyChat" if mode == "acc"
                  else "PerformanceCompletion" if args["api_type"] == "completion" else "PerformanceChat")
     generation = parse_terminal_llm_kwargs(args["llm_call_kwargs"])
@@ -113,7 +113,7 @@ def prepare_api_benchmark(job, args, inputs, python, run, cache, *, prefix_warmu
         generation.setdefault("ignore_eos", True)
     if dataset == "gsm8k":
         generation.setdefault("temperature", 0)
-    model = dict(type=f"wsl_aisbench_api.{api_class}", attr="service", abbr="wsl-api",
+    model = dict(type=f"llm_benchkit_aisbench_api.{api_class}", attr="service", abbr="llm-benchkit-api",
                  path=str(tokenizer) if tokenizer else "", model=args["model"],
                  request_rate=args["request_rate"] if mode == "perf" else 0,
                  use_timestamp=False, retry=2, url=args["api_base"].rstrip("/"),
@@ -123,7 +123,7 @@ def prepare_api_benchmark(job, args, inputs, python, run, cache, *, prefix_warmu
         model["pred_postprocessor"] = dict(
             type="ais_bench.benchmark.utils.postprocess.model_postprocessors.extract_non_reasoning_content"
         )
-    (models / "wsl_api.py").write_text(f"models = {[model]!r}\n", encoding="utf-8")
+    (models / "llm_benchkit_api.py").write_text(f"models = {[model]!r}\n", encoding="utf-8")
     if dataset == "fixed":
         source = job / "fixed.jsonl"
         run(python, "-B", __file__, "fixed", tokenizer, source, str(args["input_length"]),
@@ -141,8 +141,8 @@ def prepare_api_benchmark(job, args, inputs, python, run, cache, *, prefix_warmu
     dataset_configs = configs / "datasets"
     dataset_configs.mkdir()
     run(python, "-B", __file__, "dataset", native or "custom", source,
-        dataset_configs / "wsl_dataset.py", mode)
-    options = ["--config-dir", configs, "--models", "wsl_api", "--datasets", "wsl_dataset", "--debug"]
+        dataset_configs / "llm_benchkit_dataset.py", mode)
+    options = ["--config-dir", configs, "--models", "llm_benchkit_api", "--datasets", "llm_benchkit_dataset", "--debug"]
     if args["dataset_count"] and dataset != "gsm8k":
         options.extend(["--num-prompts", str(args["dataset_count"])])
     if not args["warmup"]:
@@ -180,7 +180,7 @@ def api_results(work, output, mode):
     if reports:
         with reports[-1].open(encoding="utf-8-sig", newline="") as stream:
             return [row for row in csv.DictReader(stream)
-                    if row.get("wsl-api") not in {None, "", "-", "--", "N/A"}]
+                    if row.get("llm-benchkit-api") not in {None, "", "-", "--", "N/A"}]
     return []
 
 
@@ -220,7 +220,7 @@ def write_dataset_config(name, source, output, mode):
     for item in datasets:
         if "path" in item:
             item["path"] = str(source)
-    Config(dict(wsl_datasets=datasets), format_python_code=False).dump(output)
+    Config(dict(llm_benchkit_datasets=datasets), format_python_code=False).dump(output)
 
 
 def csv_to_jsonl(source, output):
@@ -278,7 +278,7 @@ if __name__ == "__main__":
 
         # The pinned AISBench partitioner matches multimodal models by name.
         # Register the two Chat adapters within this runner process.
-        MM_APIS.extend(["wsl_aisbench_api.AccuracyChat", "wsl_aisbench_api.PerformanceChat"])
+        MM_APIS.extend(["llm_benchkit_aisbench_api.AccuracyChat", "llm_benchkit_aisbench_api.PerformanceChat"])
         from ais_bench.benchmark.cli.main import main
 
         sys.argv[1:] = arguments

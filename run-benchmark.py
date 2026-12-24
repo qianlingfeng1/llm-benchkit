@@ -1,4 +1,4 @@
-"""Run AISBench performance, accuracy, and DeepSWE on the current Linux host."""
+"""llm-benchkit: Run AISBench performance, accuracy, and DeepSWE on the current Linux host."""
 
 import argparse
 import getpass
@@ -321,7 +321,7 @@ def parse_args():
     parser.add_argument("--request-rate", type=float, default=0, help="Requests per second, 0 for unlimited")
     parser.add_argument("--api-type", type=str.lower, choices=("chat", "completion"), default="chat")
     parser.add_argument("--warmup", action="store_true")
-    parser.add_argument("--output-directory", default="deepswe-results", help="Parent directory on this Linux host")
+    parser.add_argument("--output-directory", default="llm-benchkit-results", help="Parent directory on this Linux host")
     parser.add_argument("--use-current-runtime", action="store_true",
                         help="Use AISBench installed in the current Python without installing runtime packages")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare the run without making model requests")
@@ -398,7 +398,7 @@ def main():
             raise ValueError("Supply an API key or use --no-auth.")
 
     cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    cache = cache_home / "aiclusterhub-deepswe"
+    cache = cache_home / "llm-benchkit"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     versions = dict(
         line.split("=", 1)
@@ -502,6 +502,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"DeepSWE setup or evaluation failed: {error}")
+        sys.exit(f"llm-benchkit setup or evaluation failed: {error}")
     except KeyboardInterrupt:
         sys.exit(130)

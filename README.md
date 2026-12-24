@@ -1,8 +1,16 @@
-# 在 Linux 服务器上运行 AISBench 测评
+# llm-benchkit
 
-将整个本仓库放到测评服务器。登录 Linux 后进入仓库目录，运行 `python3 run-benchmark.py`。Python 脚本、AISBench/Harbor 的锁定版本和共享配置都随仓库提供。测评请求、Agent 题目容器和测评产物都由当前登录的 Linux 服务器处理。
+在 Linux 服务器上使用 AISBench 和 Harbor 评测大模型的推理性能、回答准确率和 Agent 任务完成能力。
 
-**Agent 模式需要 x86_64 Linux。性能和精度模式支持 x86_64 和 aarch64 Linux。** 三种模式都需要 Python 3.10 或更新版本、Git 和 curl。Agent 模式额外需要 tar，以及当前用户可调用的 Linux Docker、Compose 和 Buildx。首次运行会联网安装运行依赖，Agent 模式还会取得题集、Agent 离线包和题目镜像。后续复用 `${XDG_CACHE_HOME:-$HOME/.cache}/aiclusterhub-deepswe`。
+```bash
+git clone https://github.com/qianlingfeng1/llm-benchkit.git
+cd llm-benchkit
+python3 run-benchmark.py --help
+```
+
+在测评服务器的仓库目录下运行 `python3 run-benchmark.py`。Python 脚本、AISBench/Harbor 的锁定版本和共享配置都随仓库提供。测评请求、Agent 题目容器和测评产物都由当前登录的 Linux 服务器处理。
+
+**Agent 模式需要 x86_64 Linux。性能和精度模式支持 x86_64 和 aarch64 Linux。** 三种模式都需要 Python 3.10 或更新版本、Git 和 curl。Agent 模式额外需要 tar，以及当前用户可调用的 Linux Docker、Compose 和 Buildx。首次运行会联网安装运行依赖，Agent 模式还会取得题集、Agent 离线包和题目镜像。后续复用 `${XDG_CACHE_HOME:-$HOME/.cache}/llm-benchkit`。
 
 通过 `OPENAI_API_KEY` 环境变量提供模型密钥，或运行时通过终端隐藏输入。服务无鉴权时加 `--no-auth`。`--prepare-only` 只准备题集和运行配置，适合检查执行环境。
 
@@ -16,7 +24,7 @@ DeepSWE 和 DeepSWE-mini 的正式题目使用 Debian 12 x86_64 容器。启动�
 python3 run-benchmark.py --mode agent --dataset DeepSWE-mini \
   --api-base 'http://model-host:8000/v1' --model 'your-model-id' \
   --attempts 1 --concurrency 5 --timeout-multiplier 1.0 \
-  --output-directory "$HOME/benchmark-results"
+  --output-directory "$HOME/llm-benchkit-results"
 ```
 
 - `--dataset` 支持 `DeepSWE` 和 `DeepSWE-mini`。复用已有题集时，用 `--dataset-path` 指向直接包含各题子目录的 Linux 路径。
@@ -39,7 +47,7 @@ python3 run-benchmark.py --mode perf --dataset GSM8K \
 - 仓库内置 [GSM8K 测试集](https://github.com/openai/grade-school-math/blob/master/grade_school_math/data/test.jsonl) 的 1319 条题目（[许可](shared/aisbench/perf/fixed/prefix_cache/raw/LICENSE)）。也可以用 `--dataset-path` 指定包含 `question` 的 JSONL 文件，或指定含 `GSM8K.jsonl` 或 `test.jsonl` 的目录，优先读取前者。
 - 每条请求有放回地随机抽取一道题。用服务对应的 tokenizer 编码，不添加特殊 token，将同一道题的 token 序列重复并截到目标长度，解码后重新编码检查，长度有偏差时再校正一次。使用 AISBench 的 `gsm8k_gen_0_shot_cot_str_perf` 模板，仅发送题目。此模式不构造共享前缀，默认跳过预热。
 - 默认输入和输出均为 2048 token，120 条请求，并发 60。默认使用流式 Chat，可加 `--api-type completion`。输出通过 `max_tokens`、`temperature=0` 和 `ignore_eos=True` 控制。服务需要支持 `ignore_eos`，上下文窗口需容纳输入、模板开销和输出。输入长度按加模板前的文本计算，实际收发 token 数以服务返回的 usage 为准。
-- 相同题库、tokenizer、输入长度和条数会复用已生成的题目，调整输出长度或并发不会重新抽题。加 `--prepare-only` 可先检查结果目录下的 `runtime/gsm8k/test.jsonl` 和 `runtime/configs/models/wsl_api.py`。若本地 tokenizer 依赖自定义 Python 代码，确认来源可信后加 `--trust-remote-code`。
+- 相同题库、tokenizer、输入长度和条数会复用已生成的题目，调整输出长度或并发不会重新抽题。加 `--prepare-only` 可先检查结果目录下的 `runtime/gsm8k/test.jsonl` 和 `runtime/configs/models/llm_benchkit_api.py`。若本地 tokenizer 依赖自定义 Python 代码，确认来源可信后加 `--trust-remote-code`。
 
 ### GSM8K Prefix Cache 压测
 
@@ -102,7 +110,7 @@ python3 run-benchmark.py --mode acc --dataset GSM8K \
 
 ## 结果位置
 
-每次运行的结果保存在 `--output-directory` 下的独立目录，默认父目录为当前 Linux 目录下的 `deepswe-results`。运行时会打印结果目录的绝对路径。
+每次运行的结果保存在 `--output-directory` 下的独立目录，默认父目录为当前 Linux 目录下的 `llm-benchkit-results`。运行时会打印结果目录的绝对路径。
 
 - `summary.json` 保存本次状态、运行参数及汇总指标，`benchmark.log` 保存实际测评日志。
 - `runtime/aisbench/` 保存 AISBench 原始产物和 Agent 的 Harbor 逐题结果。精度和性能模式在取得成绩文件后还会写出 `aisbench-results.zip`。
